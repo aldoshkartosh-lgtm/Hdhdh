@@ -1,0 +1,720 @@
+name: Build LG Remote APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Generate Android project
+        run: |
+          set -e
+          mkdir -p lgremote/app/src/main/java/com/lgremote/app lgremote/app/src/main/assets
+
+          cat > lgremote/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "LGRemote"
+          include ':app'
+          EOF
+
+          cat > lgremote/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.3.2' apply false
+          }
+          EOF
+
+          cat > lgremote/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+
+          cat > lgremote/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.lgremote.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.lgremote.app"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+          }
+          EOF
+
+          cat > lgremote/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <application
+                  android:label="LG Пульт"
+                  android:allowBackup="true"
+                  android:usesCleartextTraffic="true"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > lgremote/app/src/main/java/com/lgremote/app/MainActivity.java <<'EOF'
+          package com.lgremote.app;
+
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.os.Vibrator;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          import java.net.DatagramPacket;
+          import java.net.DatagramSocket;
+          import java.net.Inet4Address;
+          import java.net.InetAddress;
+          import java.net.InetSocketAddress;
+          import java.net.NetworkInterface;
+          import java.net.Socket;
+          import java.security.SecureRandom;
+          import java.security.cert.X509Certificate;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.List;
+          import java.util.Collections;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+
+          import javax.net.ssl.SSLContext;
+          import javax.net.ssl.TrustManager;
+          import javax.net.ssl.X509TrustManager;
+
+          import okhttp3.ConnectionSpec;
+          import okhttp3.OkHttpClient;
+          import okhttp3.Request;
+          import okhttp3.Response;
+          import okhttp3.WebSocket;
+          import okhttp3.WebSocketListener;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class MainActivity extends Activity {
+
+              static final String[] PERMS = {
+                  "LAUNCH", "LAUNCH_WEBAPP", "APP_TO_APP", "CONTROL_AUDIO",
+                  "CONTROL_INPUT_MEDIA_PLAYBACK", "CONTROL_POWER", "CONTROL_INPUT_JOYSTICK",
+                  "CONTROL_INPUT_TEXT", "CONTROL_MOUSE_AND_KEYBOARD", "CONTROL_DISPLAY",
+                  "CONTROL_INPUT_TV", "READ_INSTALLED_APPS", "READ_RUNNING_APPS",
+                  "READ_INPUT_DEVICE_LIST", "READ_TV_CHANNEL_LIST", "READ_CURRENT_CHANNEL",
+                  "READ_POWER_STATE", "READ_NETWORK_STATE", "WRITE_NOTIFICATION_TOAST"
+              };
+
+              WebView web;
+              SharedPreferences sp;
+              OkHttpClient client;
+              WebSocket ws;
+              WebSocket ptr;
+              boolean ptrReady = false;
+              boolean ptrRequested = false;
+              final List<String> pending = new ArrayList<>();
+              int idc = 1;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  sp = getSharedPreferences("lg", MODE_PRIVATE);
+                  client = buildClient();
+                  web = new WebView(this);
+                  web.setBackgroundColor(Color.BLACK);
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  web.addJavascriptInterface(new Bridge(), "Android");
+                  web.setWebViewClient(new WebViewClient());
+                  setContentView(web);
+                  web.loadUrl("file:///android_asset/index.html");
+              }
+
+              OkHttpClient buildClient() {
+                  try {
+                      final X509TrustManager tm = new X509TrustManager() {
+                          public void checkClientTrusted(X509Certificate[] c, String a) {}
+                          public void checkServerTrusted(X509Certificate[] c, String a) {}
+                          public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                      };
+                      SSLContext ctx = SSLContext.getInstance("TLS");
+                      ctx.init(null, new TrustManager[]{tm}, new SecureRandom());
+                      return new OkHttpClient.Builder()
+                          .sslSocketFactory(ctx.getSocketFactory(), tm)
+                          .hostnameVerifier((h, sess) -> true)
+                          .connectionSpecs(Arrays.asList(ConnectionSpec.COMPATIBLE_TLS, ConnectionSpec.CLEARTEXT))
+                          .connectTimeout(5, TimeUnit.SECONDS)
+                          .readTimeout(0, TimeUnit.MILLISECONDS)
+                          .pingInterval(20, TimeUnit.SECONDS)
+                          .build();
+                  } catch (Exception e) {
+                      return new OkHttpClient();
+                  }
+              }
+
+              void js(final String type, final String data) {
+                  runOnUiThread(() -> web.evaluateJavascript(
+                      "window.onNative&&window.onNative(" + JSONObject.quote(type) + "," + JSONObject.quote(data) + ")", null));
+              }
+
+              synchronized boolean stale(WebSocket w) {
+                  return w != ws;
+              }
+
+              synchronized void closeAll() {
+                  try { if (ws != null) ws.close(1000, null); } catch (Exception e) {}
+                  try { if (ptr != null) ptr.close(1000, null); } catch (Exception e) {}
+                  ws = null;
+                  ptr = null;
+                  ptrReady = false;
+                  ptrRequested = false;
+                  pending.clear();
+              }
+
+              synchronized void connectTv(final String addr, final boolean secure) {
+                  closeAll();
+                  String url = secure ? "wss://" + addr + ":3001" : "ws://" + addr + ":3000";
+                  js("status", "Подключение: " + url);
+                  Request r = new Request.Builder().url(url).build();
+                  ws = client.newWebSocket(r, new WebSocketListener() {
+                      @Override
+                      public void onOpen(WebSocket w, Response resp) {
+                          if (stale(w)) return;
+                          try {
+                              JSONObject reg = new JSONObject();
+                              reg.put("type", "register");
+                              reg.put("id", "register_0");
+                              JSONObject p = new JSONObject();
+                              p.put("forcePairing", false);
+                              p.put("pairingType", "PROMPT");
+                              String ck = sp.getString("ck", null);
+                              if (ck != null) p.put("client-key", ck);
+                              JSONObject man = new JSONObject();
+                              man.put("manifestVersion", 1);
+                              man.put("permissions", new JSONArray(Arrays.asList(PERMS)));
+                              p.put("manifest", man);
+                              reg.put("payload", p);
+                              w.send(reg.toString());
+                          } catch (Exception e) {
+                              js("status", "Ошибка: " + e.getMessage());
+                          }
+                      }
+
+                      @Override
+                      public void onMessage(WebSocket w, String text) {
+                          if (stale(w)) return;
+                          try {
+                              JSONObject o = new JSONObject(text);
+                              String type = o.optString("type");
+                              String id = o.optString("id");
+                              JSONObject pl = o.optJSONObject("payload");
+                              if ("registered".equals(type)) {
+                                  String key = pl == null ? "" : pl.optString("client-key");
+                                  if (!key.isEmpty()) sp.edit().putString("ck", key).apply();
+                                  js("connected", "1");
+                                  js("status", "Подключено к ТВ");
+                              } else if ("response".equals(type) && "register_0".equals(id)) {
+                                  js("status", "Подтвердите подключение на экране ТВ");
+                              } else if ("response".equals(type) && "ptr".equals(id)) {
+                                  if (pl != null && pl.has("socketPath")) openPtr(pl.optString("socketPath"));
+                              } else if ("error".equals(type)) {
+                                  js("status", "Ошибка ТВ: " + o.optString("error"));
+                                  if ("ptr".equals(id)) synchronized (MainActivity.this) { ptrRequested = false; }
+                              }
+                          } catch (Exception e) {
+                              // ignore bad message
+                          }
+                      }
+
+                      @Override
+                      public void onFailure(WebSocket w, Throwable t, Response resp) {
+                          if (stale(w)) return;
+                          if (secure) {
+                              connectTv(addr, false);
+                          } else {
+                              js("connected", "0");
+                              js("status", "Не удалось подключиться: " + t.getMessage());
+                          }
+                      }
+
+                      @Override
+                      public void onClosed(WebSocket w, int code, String reason) {
+                          if (stale(w)) return;
+                          js("connected", "0");
+                          js("status", "Соединение закрыто");
+                      }
+                  });
+              }
+
+              void openPtr(String path) {
+                  Request r = new Request.Builder().url(path).build();
+                  WebSocket n = client.newWebSocket(r, new WebSocketListener() {
+                      @Override
+                      public void onOpen(WebSocket w, Response resp) {
+                          synchronized (MainActivity.this) {
+                              ptr = w;
+                              ptrReady = true;
+                              for (String m : pending) w.send(m);
+                              pending.clear();
+                          }
+                      }
+
+                      @Override
+                      public void onFailure(WebSocket w, Throwable t, Response resp) {
+                          synchronized (MainActivity.this) {
+                              if (ptr == w || !ptrReady) { ptr = null; ptrReady = false; ptrRequested = false; }
+                          }
+                      }
+
+                      @Override
+                      public void onClosed(WebSocket w, int code, String reason) {
+                          synchronized (MainActivity.this) {
+                              if (ptr == w) { ptr = null; ptrReady = false; ptrRequested = false; }
+                          }
+                      }
+                  });
+              }
+
+              synchronized void request(String id, String uri, JSONObject payload) {
+                  if (ws == null) {
+                      js("status", "Нет подключения к ТВ");
+                      return;
+                  }
+                  try {
+                      JSONObject o = new JSONObject();
+                      o.put("type", "request");
+                      o.put("id", id);
+                      o.put("uri", uri);
+                      if (payload != null) o.put("payload", payload);
+                      ws.send(o.toString());
+                  } catch (Exception e) {
+                      js("status", "Ошибка: " + e.getMessage());
+                  }
+              }
+
+              synchronized void sendButton(String name) {
+                  String m = "type:button\nname:" + name + "\n\n";
+                  if (ptr != null && ptrReady) {
+                      ptr.send(m);
+                      return;
+                  }
+                  pending.add(m);
+                  if (!ptrRequested && ws != null) {
+                      ptrRequested = true;
+                      request("ptr", "ssap://com.webos.service.networkinput/getPointerInputSocket", null);
+                  } else if (ws == null) {
+                      pending.clear();
+                      js("status", "Нет подключения к ТВ");
+                  }
+              }
+
+              void buzz() {
+                  try {
+                      Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+                      if (v != null) v.vibrate(15);
+                  } catch (Exception e) {}
+              }
+
+              boolean portOpen(String host, int port) {
+                  Socket s = new Socket();
+                  try {
+                      s.connect(new InetSocketAddress(host, port), 700);
+                      return true;
+                  } catch (Exception e) {
+                      return false;
+                  } finally {
+                      try { s.close(); } catch (Exception e) {}
+                  }
+              }
+
+              void doScan() {
+                  try {
+                      String base = null;
+                      String fallback = null;
+                      for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                          if (!ni.isUp() || ni.isLoopback()) continue;
+                          for (InetAddress a : Collections.list(ni.getInetAddresses())) {
+                              if (a instanceof Inet4Address && a.isSiteLocalAddress()) {
+                                  String h = a.getHostAddress();
+                                  String b = h.substring(0, h.lastIndexOf('.') + 1);
+                                  if (ni.getName().startsWith("wlan")) base = b;
+                                  else fallback = b;
+                              }
+                          }
+                      }
+                      if (base == null) base = fallback;
+                      if (base == null) {
+                          js("status", "Подключите телефон к Wi-Fi, к которому подключён ТВ");
+                          return;
+                      }
+                      js("status", "Ищу ТВ в сети " + base + "x ...");
+                      final List<String> found = Collections.synchronizedList(new ArrayList<String>());
+                      ExecutorService ex = Executors.newFixedThreadPool(64);
+                      for (int i = 1; i < 255; i++) {
+                          final String host = base + i;
+                          ex.execute(() -> {
+                              if (portOpen(host, 3001) || portOpen(host, 3000)) found.add(host);
+                          });
+                      }
+                      ex.shutdown();
+                      ex.awaitTermination(30, TimeUnit.SECONDS);
+                      js("found", new JSONArray(new ArrayList<String>(found)).toString());
+                  } catch (Exception e) {
+                      js("status", "Ошибка поиска: " + e.getMessage());
+                  }
+              }
+
+              class Bridge {
+                  @JavascriptInterface
+                  public void scan() {
+                      new Thread(() -> doScan()).start();
+                  }
+
+                  @JavascriptInterface
+                  public void connect(String addr) {
+                      connectTv(addr.trim(), true);
+                  }
+
+                  @JavascriptInterface
+                  public void btn(String name) {
+                      buzz();
+                      sendButton(name);
+                  }
+
+                  @JavascriptInterface
+                  public void ssap(String uri, String payload) {
+                      buzz();
+                      try {
+                          JSONObject p = (payload == null || payload.isEmpty()) ? null : new JSONObject(payload);
+                          request("r" + (idc++), uri, p);
+                      } catch (Exception e) {
+                          js("status", "Ошибка: " + e.getMessage());
+                      }
+                  }
+
+                  @JavascriptInterface
+                  public void wol(final String mac, final String bcast) {
+                      buzz();
+                      new Thread(() -> {
+                          try {
+                              String[] hex = mac.trim().split("[:\\-]");
+                              if (hex.length != 6) throw new Exception("MAC должен быть вида AA:BB:CC:DD:EE:FF");
+                              byte[] mb = new byte[6];
+                              for (int i = 0; i < 6; i++) mb[i] = (byte) Integer.parseInt(hex[i], 16);
+                              byte[] pkt = new byte[6 + 16 * 6];
+                              for (int i = 0; i < 6; i++) pkt[i] = (byte) 0xFF;
+                              for (int i = 6; i < pkt.length; i += 6) System.arraycopy(mb, 0, pkt, i, 6);
+                              DatagramSocket ds = new DatagramSocket();
+                              ds.setBroadcast(true);
+                              ds.send(new DatagramPacket(pkt, pkt.length, InetAddress.getByName(bcast), 9));
+                              ds.send(new DatagramPacket(pkt, pkt.length, InetAddress.getByName("255.255.255.255"), 9));
+                              ds.close();
+                              js("status", "Сигнал включения отправлен");
+                          } catch (Exception e) {
+                              js("status", "Ошибка включения: " + e.getMessage());
+                          }
+                      }).start();
+                  }
+
+                  @JavascriptInterface
+                  public String getPref(String k) {
+                      return sp.getString("p_" + k, "");
+                  }
+
+                  @JavascriptInterface
+                  public void setPref(String k, String v) {
+                      sp.edit().putString("p_" + k, v).apply();
+                  }
+              }
+          }
+          EOF
+
+          cat > lgremote/app/src/main/assets/index.html <<'EOF'
+          <!DOCTYPE html>
+          <html lang="ru">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+          <title>LG Пульт</title>
+          <style>
+            * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+            body { margin: 0; background: #0f1115; color: #eee; font-family: system-ui, sans-serif; padding: 12px; padding-bottom: 40px; }
+            .top { display: flex; gap: 8px; align-items: center; }
+            input { background: #1c1f26; border: 1px solid #333; color: #fff; border-radius: 10px; padding: 12px; font-size: 16px; width: 100%; user-select: text; }
+            button { background: #23272f; color: #fff; border: 0; border-radius: 14px; font-size: 17px; padding: 14px 0; }
+            button:active { background: #3a4150; transform: scale(.96); }
+            .go { background: #a50034; padding: 12px 16px; white-space: nowrap; }
+            .st { font-size: 13px; color: #9aa; margin: 8px 2px; display: flex; align-items: center; gap: 6px; min-height: 20px; }
+            .dot { width: 10px; height: 10px; border-radius: 50%; background: #c33; flex: none; }
+            .dot.on { background: #3c6; }
+            .row { display: flex; gap: 8px; margin-top: 8px; }
+            .row > * { flex: 1; }
+            .dpad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 14px auto 0; max-width: 300px; }
+            .dpad button { padding: 22px 0; font-size: 22px; }
+            .ok { background: #a50034; font-weight: 700; }
+            .red { background: #c0392b; } .green { background: #27ae60; } .yellow { background: #d4ac0d; color: #000; } .blue { background: #2e86c1; }
+            .pwr { background: #7a1f1f; }
+            .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+            .vc { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+            .vc > div { display: flex; flex-direction: column; gap: 8px; }
+            h4 { margin: 18px 2px 4px; font-size: 13px; color: #889; font-weight: 500; text-transform: uppercase; letter-spacing: .5px; }
+            .small { font-size: 14px; padding: 12px 0; }
+            details { margin-top: 16px; }
+            summary { color: #9aa; font-size: 14px; padding: 6px 2px; }
+          </style>
+          </head>
+          <body>
+          <div class="top">
+            <input id="ip" placeholder="IP телевизора, напр. 192.168.1.50" inputmode="decimal">
+            <button class="go" onclick="conn()">Подключить</button>
+          </div>
+          <div class="st"><span class="dot" id="dot"></span><span id="st">Нажмите «Найти ТВ автоматически»</span></div>
+          <div class="row"><button class="small" onclick="scan()">Найти ТВ автоматически</button></div>
+          <div class="row" id="cands" style="flex-wrap:wrap"></div>
+
+          <div class="row">
+            <button class="pwr" onclick="power()">Включить</button>
+            <button class="pwr" onclick="S('ssap://system/turnOff')">Выключить</button>
+            <button onclick="toggleMute()">🔇</button>
+          </div>
+
+          <div class="dpad">
+            <span></span><button onclick="B('UP')">▲</button><span></span>
+            <button onclick="B('LEFT')">◀</button><button class="ok" onclick="B('ENTER')">OK</button><button onclick="B('RIGHT')">▶</button>
+            <span></span><button onclick="B('DOWN')">▼</button><span></span>
+          </div>
+
+          <div class="row">
+            <button onclick="B('BACK')">◀ Назад</button>
+            <button onclick="B('HOME')">⌂ Домой</button>
+            <button onclick="B('EXIT')">✕ Выход</button>
+          </div>
+          <div class="row">
+            <button onclick="B('MENU')">☰ Меню</button>
+            <button onclick="B('INFO')">ℹ Инфо</button>
+          </div>
+
+          <div class="vc">
+            <div>
+              <button onclick="S('ssap://audio/volumeUp')">Гр +</button>
+              <button onclick="S('ssap://audio/volumeDown')">Гр −</button>
+            </div>
+            <div>
+              <button onclick="S('ssap://tv/channelUp')">Кан +</button>
+              <button onclick="S('ssap://tv/channelDown')">Кан −</button>
+            </div>
+          </div>
+
+          <h4>Медиа</h4>
+          <div class="row">
+            <button class="small" onclick="S('ssap://media.controls/rewind')">⏪</button>
+            <button class="small" onclick="S('ssap://media.controls/play')">▶</button>
+            <button class="small" onclick="S('ssap://media.controls/pause')">⏸</button>
+            <button class="small" onclick="S('ssap://media.controls/stop')">⏹</button>
+            <button class="small" onclick="S('ssap://media.controls/fastForward')">⏩</button>
+          </div>
+
+          <h4>Цветные</h4>
+          <div class="row">
+            <button class="red" onclick="B('RED')">&nbsp;</button>
+            <button class="green" onclick="B('GREEN')">&nbsp;</button>
+            <button class="yellow" onclick="B('YELLOW')">&nbsp;</button>
+            <button class="blue" onclick="B('BLUE')">&nbsp;</button>
+          </div>
+
+          <h4>Приложения</h4>
+          <div class="grid3" id="apps"></div>
+
+          <h4>Входы</h4>
+          <div class="grid3" id="inputs"></div>
+
+          <h4>Ввод текста</h4>
+          <div class="row">
+            <input id="txt" placeholder="Текст для поиска на ТВ">
+          </div>
+          <div class="row">
+            <button class="small" onclick="sendText()">Отправить</button>
+            <button class="small" onclick="S('ssap://com.webos.service.ime/deleteCharacters', {count: 1})">⌫</button>
+            <button class="small" onclick="S('ssap://com.webos.service.ime/sendEnterKey')">Enter</button>
+          </div>
+
+          <h4>Цифры</h4>
+          <div class="grid3" id="nums"></div>
+
+          <details>
+            <summary>Настройки включения (Wake-on-LAN)</summary>
+            <input id="mac" placeholder="MAC-адрес ТВ, AA:BB:CC:DD:EE:FF">
+            <div style="font-size:12px;color:#889;margin-top:6px">MAC смотрите в настройках ТВ: Сеть → Wi‑Fi/Проводное подключение. Для включения по сети на ТВ должна быть включена опция «Включить через Wi‑Fi / LAN».</div>
+          </details>
+
+          <script>
+          var A = window.Android;
+          function $(i) { return document.getElementById(i); }
+          function B(n) { if (A) A.btn(n); else console.log('btn', n); }
+          function S(u, p) { if (A) A.ssap(u, p ? JSON.stringify(p) : ''); else console.log('ssap', u, p); }
+          var muted = false;
+          function toggleMute() { muted = !muted; S('ssap://audio/setMute', {mute: muted}); }
+          function sendText() {
+            var t = $('txt').value;
+            if (!t) return;
+            S('ssap://com.webos.service.ime/insertText', {text: t, replace: 0});
+            $('txt').value = '';
+          }
+          function conn() {
+            var ip = $('ip').value.trim();
+            if (!ip) { $('st').textContent = 'Введите IP телевизора'; return; }
+            if (A) { A.setPref('ip', ip); A.connect(ip); } else console.log('connect', ip);
+          }
+          function power() {
+            var ip = $('ip').value.trim();
+            var mac = $('mac').value.trim();
+            if (!mac) { $('st').textContent = 'Укажите MAC в настройках внизу'; return; }
+            if (A) { A.setPref('mac', mac); A.wol(mac, ip.replace(/\.\d+$/, '.255')); }
+          }
+          window.onNative = function (t, d) {
+            if (t === 'status') $('st').textContent = d;
+            if (t === 'connected') $('dot').className = d === '1' ? 'dot on' : 'dot';
+            if (t === 'found') {
+              var list = [];
+              try { list = JSON.parse(d); } catch (e) {}
+              $('cands').innerHTML = '';
+              if (list.length === 0) {
+                $('st').textContent = 'ТВ не найден. Он включён и в той же Wi-Fi сети, что и телефон?';
+              } else if (list.length === 1) {
+                $('ip').value = list[0];
+                conn();
+              } else {
+                $('st').textContent = 'Найдено несколько устройств, выберите ТВ:';
+                list.forEach(function (ip) {
+                  var b = document.createElement('button');
+                  b.className = 'small';
+                  b.style.flex = '1 1 45%';
+                  b.textContent = ip;
+                  b.onclick = function () { $('ip').value = ip; $('cands').innerHTML = ''; conn(); };
+                  $('cands').appendChild(b);
+                });
+              }
+            }
+          };
+          function scan() {
+            $('cands').innerHTML = '';
+            if (A) A.scan(); else console.log('scan');
+          }
+
+          var apps = [
+            ['YouTube', 'youtube.leanback.v4'],
+            ['Netflix', 'netflix'],
+            ['Prime Video', 'amazon'],
+            ['Disney+', 'com.disney.disneyplus-prod'],
+            ['Браузер', 'com.webos.app.browser'],
+            ['Медиа', 'com.webos.app.mediadiscovery']
+          ];
+          apps.forEach(function (a) {
+            var b = document.createElement('button');
+            b.className = 'small';
+            b.textContent = a[0];
+            b.onclick = function () { S('ssap://system.launcher/launch', {id: a[1]}); };
+            $('apps').appendChild(b);
+          });
+
+          ['HDMI_1', 'HDMI_2', 'HDMI_3', 'HDMI_4'].forEach(function (h) {
+            var b = document.createElement('button');
+            b.className = 'small';
+            b.textContent = h.replace('_', ' ');
+            b.onclick = function () { S('ssap://tv/switchInput', {inputId: h}); };
+            $('inputs').appendChild(b);
+          });
+
+          ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', ''].forEach(function (n) {
+            if (n === '') { $('nums').appendChild(document.createElement('span')); return; }
+            var b = document.createElement('button');
+            b.textContent = n;
+            b.onclick = function () { B(n); };
+            $('nums').appendChild(b);
+          });
+
+          if (A) {
+            $('ip').value = A.getPref('ip') || '';
+            $('mac').value = A.getPref('mac') || '';
+            if ($('ip').value) conn(); else scan();
+          }
+          </script>
+          </body>
+          </html>
+          EOF
+
+      - name: Build APK
+        working-directory: lgremote
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK
+        run: cp lgremote/app/build/outputs/apk/debug/app-debug.apk LG-Remote.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LG-Remote-APK
+          path: LG-Remote.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: LG Пульт (сборка ${{ github.run_number }})
+          files: LG-Remote.apk
